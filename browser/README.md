@@ -174,3 +174,38 @@ Tests: `cargo test` runs the unit tests. With `EIDOLON_BROWSER_CHROME` set
 (it is in `nix develop`), it also runs `tests/real_browser.rs`, which drives
 real Chromium against two local test sites and checks, among other things,
 that a confined page never reaches the other site.
+
+## Pool: several browsers at once
+
+One browser cannot show two pages, so two agents cannot look at two sites. The service was
+already per-instance configurable — `EIDOLON_SERVICE_PORT`, `EIDOLON_BROWSER_TOKEN_FILE`, and
+a fresh profile per process — so the pool needed no rebuild. What changed is the tool layer:
+every `browser_*` tool that calls the service now takes an optional `instance`.
+
+| instance | port | token file | meaning |
+|---|---|---|---|
+| 1 (default) | 8090 | `browser.token` | the shared browser, unchanged |
+| 2 | 8095 | `browser-2.token` | own Chromium, profile, cookies, page |
+| 3 | 8096 | `browser-3.token` | |
+| 4 | 8097 | `browser-4.token` | |
+| 5 | 8098 | `browser-5.token` | |
+
+```bash
+./pool.sh start        # instances 2-5 (skips any already alive)
+./pool.sh status
+./pool.sh stop         # leaves instance 1 alone
+```
+
+`pool.sh` resolves the binary the way the package installed it — `$EIDOLON_BROWSER_BIN`, then
+`eidolon-browser` on `PATH`, then `~/.nix-profile/bin`, then the exe of an instance already
+running — so the pool inherits the *packaged* browser. Under Nix that matters: the wrapper sets
+`--set-default EIDOLON_BROWSER_CHROME <nixpkgs chromium>`, and launching around the wrapper
+would fall back to whatever chromium happens to be on `PATH`.
+
+Ports 8091-8093 belong to other plugin services; do not reuse them. Measured on one machine:
+five instances up, three concurrent `open` calls to three different sites in 3.55 s, and an
+instance on `example.com` sharing no cookie jar with instance 1.
+
+Editing a tool script changes its hash, so its vouch lapses and the gate asks again —
+`eidolon plugins trust browser` re-vouches. `eidolon plugins update --force` overwrites local
+edits; this patch is meant to go upstream instead.
