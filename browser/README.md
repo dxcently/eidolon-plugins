@@ -177,34 +177,107 @@ that a confined page never reaches the other site.
 
 ## Pool: several browsers at once
 
-One browser cannot show two pages, so two agents cannot look at two sites. The service was
-already per-instance configurable — `EIDOLON_SERVICE_PORT`, `EIDOLON_BROWSER_TOKEN_FILE`, and
-a fresh profile per process — so the pool needed no rebuild. What changed is the tool layer:
-every `browser_*` tool that calls the service now takes an optional `instance`.
+One browser cannot show two pages, so two agents cannot look at two sites. Every `browser_*`
+tool that calls the service takes an optional `instance`, and the service carries a second
+mode — `eidolon-browser --pool` — that starts instances when they are asked for and holds the
+machine's memory line.
 
-| instance | port | token file | meaning |
+| instance | port | token file | |
 |---|---|---|---|
-| 1 (default) | 8090 | `browser.token` | the shared browser, unchanged |
-| 2 | 8095 | `browser-2.token` | own Chromium, profile, cookies, page |
-| 3 | 8096 | `browser-3.token` | |
-| 4 | 8097 | `browser-4.token` | |
-| 5 | 8098 | `browser-5.token` | |
+| 1 (default) | 8090 | `browser.token` | the plugin's declared service, unchanged |
+| n >= 2 | 8093+n | `browser.token` | own Chromium, profile, cookies, page — 2 is 8095 |
+| supervisor | 8094 | `browser-pool.token` | `eidolon-browser --pool` |
+
+There is no fifth instance to run out of: the port is a formula, and a tool call naming
+`instance: 12` gets one. Two things make that cheap — every instance answers to the **same**
+token file, so a new instance number needs no new token and no new grant, and the tool asks
+the supervisor (`POST /ensure`) before it dials, so an instance nobody started yet is started
+by the call that wants it.
 
 ```bash
-./pool.sh start        # instances 2-5 (skips any already alive)
-./pool.sh status
-./pool.sh stop         # leaves instance 1 alone
+./pool.sh start             # the supervisor; no instances until something asks
+./pool.sh start --count 4   # ... and instances 2-5 now, warm
+./pool.sh status            # per-instance port, pid, calls, idle, RSS, and the headroom left
+./pool.sh stop              # release every instance; the supervisor stays up
+./pool.sh stop --all        # ... and stop the supervisor
 ```
+
+The supervisor never touches instance 1: `eidolon plugins service start browser` is the harness
+browser's own command, and a tool call against a dead instance says which port it dialled and
+which command serves it.
+
+### Optional cap, and the guard that is not optional
+
+Unbounded is the default — `EIDOLON_POOL_MAX=0` — and the ceiling is the machine's, enforced
+before every spawn:
+
+| variable | default | |
+|---|---|---|
+| `EIDOLON_POOL_MAX` | `0` | instances at once; `0` is no cap |
+| `EIDOLON_POOL_MEM_PCT` | `70` | the pool's process trees may not exceed this share of MemTotal |
+| `EIDOLON_POOL_RESERVE_MB` | `2048` | nothing is spawned that leaves less than this available |
+| `EIDOLON_POOL_IDLE_S` | `900` | an instance with no calls for this long is reaped |
+| `EIDOLON_POOL_SPAWN_PER_MIN` | `6` | spawning is rate-limited, so a loop cannot make a hundred |
+| `EIDOLON_POOL_LEDGER` | `~/.cache/eidolon/browser-pool/usage.jsonl` | spawn/reap rows with the calls and uptime each instance cost |
+| `EIDOLON_POOL_PORT` | `8094` | change the `base_url` in `tools/browser_*.rn` to match |
+
+The estimate a spawn is judged by is the largest live instance, not a constant: Chromium's
+own footprint is what it is on the page you asked for, and the supervisor reads it from `/proc`
+each time. A refusal is the answer, not a retry loop:
+
+```json
+{"ok":false,"error":"memory guard: the pool holds 12480 MB, one more instance is ~1500 MB, and EIDOLON_POOL_MEM_PCT is 70% of 15736 MB"}
+```
+
+That text is what the tool reports, so a model reading it knows the difference between "the
+machine is full" and "start the supervisor". Usage is a record rather than a reputation: the
+supervisor writes a ledger row on every spawn, idle reap, release and exit — instance, port,
+pid, uptime, calls — and `GET /usage` says the same for what is live right now.
 
 `pool.sh` resolves the binary the way the package installed it — `$EIDOLON_BROWSER_BIN`, then
 `eidolon-browser` on `PATH`, then `~/.nix-profile/bin`, then the exe of an instance already
 running — so the pool inherits the *packaged* browser. Under Nix that matters: the wrapper sets
 `--set-default EIDOLON_BROWSER_CHROME <nixpkgs chromium>`, and launching around the wrapper
-would fall back to whatever chromium happens to be on `PATH`.
+would fall back to whatever chromium happens to be on `PATH`. The supervisor then starts
+instances from **its own** binary (`current_exe`), so a pool can never mix builds.
+
+On a machine whose service is a systemd unit (as instance 1 usually is), one unit drives the
+pool — it reuses `pool.sh`'s resolver, so no store path is pinned and a plugin update does not
+leave a unit pointing at a deleted binary:
+
+```bash
+cat > ~/.config/systemd/user/eidolon-browser-pool.service <<'EOF'
+[Unit]
+Description=eidolon browser pool supervisor
+After=eidolon-browser.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=%h/.config/eidolon/plugins/browser/pool.sh start
+ExecStop=%h/.config/eidolon/plugins/browser/pool.sh stop --all
+
+[Install]
+WantedBy=default.target
+EOF
+systemctl --user daemon-reload && systemctl --user enable --now eidolon-browser-pool
+```
+
+The two token files are the ones the tools read, so they are the two the gate needs granted
+(`plugin.rn` claims both):
+
+```bash
+eidolon plugins grant --plugin browser file:~/.config/eidolon/browser.token
+eidolon plugins grant --plugin browser file:~/.config/eidolon/browser-pool.token
+```
+
+`browser-2.token` … `browser-5.token` from the first cut of the pool are unused now and can be
+deleted; so can the grants that named them.
 
 Ports 8091-8093 belong to other plugin services; do not reuse them. Measured on one machine:
-five instances up, three concurrent `open` calls to three different sites in 3.55 s, and an
-instance on `example.com` sharing no cookie jar with instance 1.
+five instances up, three concurrent `open` calls to three different sites in 3.55 s, an
+instance on `example.com` sharing no cookie jar with instance 1, and ~1.5 GB of RSS per live
+instance — which is why the guard, not the cap, is what bounds this.
 
 Editing a tool script changes its hash, so its vouch lapses and the gate asks again —
 `eidolon plugins trust browser` re-vouches. `eidolon plugins update --force` overwrites local

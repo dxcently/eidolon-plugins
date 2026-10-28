@@ -5,7 +5,7 @@ pub fn manifest() {
     #{
         name: "browser",
         version: "0.1.0",
-        description: "one headless Chromium for the whole machine, behind seven tools",
+        description: "headless Chromium for the whole machine -- one instance per agent, up to five -- behind seven tools",
         // The daemon, declared: `eidolon plugins service approve browser`
         // records the operator's yes against THIS text by hash, so an edit
         // here asks again, and `service start` then runs it detached with
@@ -19,7 +19,14 @@ pub fn manifest() {
         },
         claims: #{
             tools: ["open", "snapshot", "click", "type", "read", "back", "state"],
-            grants: ["file:~/.config/eidolon/browser.token"],
+            // One token per role, not per instance: browsers share browser.token, the
+            // supervisor has its own. Per-instance tokens would need a fresh grant for
+            // every instance number nobody had used yet.
+            // `eidolon plugins grant --plugin browser <source>` writes a row per verb.
+            grants: [
+                "file:~/.config/eidolon/browser.token",
+                "file:~/.config/eidolon/browser-pool.token",
+            ],
             workflows: ["page_walk", "page_watch"],
         },
     }

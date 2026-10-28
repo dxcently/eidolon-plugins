@@ -3,9 +3,14 @@
 //!
 //! ```text
 //! GET  /health   {"status": "ok", "chromium_installed": bool}   no auth, never launches
+//! GET  /stats    {"calls": n, "last_call_unix": t, ...}        auth; what a supervisor polls
 //! POST /call     {"method": "open", "args": {...}}  ->  {"ok": true, "result": ...}
 //!                                                       {"ok": false, "error": "..."}
 //! ```
+//!
+//! `eidolon-browser --pool` is the other mode: the supervisor that starts
+//! instances on demand (see `pool.rs`). Same binary, so a pool always runs the
+//! build it came with.
 //!
 //! `/call` wants `Authorization: Bearer <token>`. The token is the file
 //! `EIDOLON_BROWSER_TOKEN_FILE` (default `~/.config/eidolon/browser.token`),
@@ -16,6 +21,7 @@
 
 mod browser;
 mod filter;
+mod pool;
 mod origin;
 mod proxy;
 mod snapshot;
@@ -24,7 +30,8 @@ mod text;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -46,11 +53,21 @@ struct App {
     state: Mutex<State>,
     expected: Vec<u8>,
     chrome: Option<PathBuf>,
+    /// What `/stats` reports: calls per method, and when the last one was.
+    started_unix: u64,
+    calls: [AtomicU64; METHODS.len()],
+    last_call_unix: AtomicU64,
 }
 
 #[tokio::main]
 async fn main() {
-    if let Err(e) = run().await {
+    // Two modes, one binary: `--pool` is the supervisor.
+    let result = if std::env::args().any(|a| a == "--pool") {
+        pool::run().await
+    } else {
+        run().await
+    };
+    if let Err(e) = result {
         eprintln!("eidolon-browser: {e}");
         std::process::exit(1);
     }
@@ -89,10 +106,14 @@ async fn run() -> Result<(), String> {
         state: Mutex::new(State::new(chrome.clone(), proxy)),
         expected: format!("Bearer {token}").into_bytes(),
         chrome: chrome.clone(),
+        started_unix: now_unix(),
+        calls: Default::default(),
+        last_call_unix: AtomicU64::new(0),
     });
 
     let router = Router::new()
         .route("/health", get(health))
+        .route("/stats", get(stats))
         .route("/call", post(call))
         .with_state(app.clone());
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
@@ -117,6 +138,37 @@ async fn health(Extract(app): Extract<Arc<App>>) -> Json<Value> {
         "status": "ok",
         "chromium_installed": app.chrome.as_deref().is_some_and(Path::is_file),
     }))
+}
+
+/// This process's own usage, for the supervisor to poll. Authed: the numbers are
+/// the operator's.
+async fn stats(Extract(app): Extract<Arc<App>>, headers: HeaderMap) -> (StatusCode, Json<Value>) {
+    let supplied = headers
+        .get("authorization")
+        .map_or(&[][..], |v| v.as_bytes());
+    if !bool::from(supplied.ct_eq(&app.expected)) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "bad token" })),
+        );
+    }
+    let mut by_method = serde_json::Map::new();
+    let mut calls = 0;
+    for (i, name) in METHODS.iter().enumerate() {
+        let n = app.calls[i].load(Ordering::Relaxed);
+        calls += n;
+        by_method.insert((*name).to_string(), json!(n));
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "started_unix": app.started_unix,
+            "calls": calls,
+            "last_call_unix": app.last_call_unix.load(Ordering::Relaxed),
+            "by_method": by_method,
+        })),
+    )
 }
 
 async fn call(
@@ -160,12 +212,23 @@ async fn call(
         }
         None => json!({}),
     };
+    if let Some(i) = METHODS.iter().position(|m| *m == method) {
+        app.calls[i].fetch_add(1, Ordering::Relaxed);
+    }
+    app.last_call_unix.store(now_unix(), Ordering::Relaxed);
     let result = app.state.lock().await.call(method, &args).await;
     let reply = match result {
         Ok(v) => json!({ "ok": true, "result": v }),
         Err(e) => json!({ "ok": false, "error": e }),
     };
     (StatusCode::OK, Json(reply))
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn token_file() -> PathBuf {
@@ -179,7 +242,7 @@ fn token_file() -> PathBuf {
 }
 
 /// The token in `path`, made there (mode 0600) if it isn't yet.
-fn load_token(path: &Path) -> Result<String, String> {
+pub(crate) fn load_token(path: &Path) -> Result<String, String> {
     use std::io::{Read, Write};
     if let Ok(t) = std::fs::read_to_string(path) {
         let t = t.trim();
@@ -228,7 +291,7 @@ fn find_chrome() -> Option<PathBuf> {
     None
 }
 
-async fn shutdown() {
+pub(crate) async fn shutdown() {
     let ctrl_c = tokio::signal::ctrl_c();
     #[cfg(unix)]
     {

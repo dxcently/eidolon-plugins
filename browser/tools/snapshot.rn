@@ -9,7 +9,7 @@ pub fn manifest() {
             "properties": #{
                 "instance": #{
                     "type": "integer",
-                    "description": "Which pooled browser to use. 1 (default) is the shared browser on 127.0.0.1:8090; 2-5 are extra instances on 8095-8098, each with its own Chromium profile, cookies and page, so two agents can look at two sites at once. Start them with ./pool.sh start (in this plugin's directory).",
+                    "description": "Which browser to use. 1 (default) is the shared browser on 127.0.0.1:8090; every n >= 2 is its own instance on 8093+n with its own Chromium profile, cookies and page, started on demand by the pool supervisor. There is no fixed ceiling: the supervisor refuses a spawn rather than exhaust the machine's memory, and says which limit refused it.",
                 },
                 "timeout_s": #{
                     "type": "integer",
@@ -55,27 +55,61 @@ pub async fn call(input) {
 // Chromium, profile, cookie jar and page -- one instance cannot show two pages, which is why
 // the pool exists. Instance 1 is the shared browser on 127.0.0.1:8090; 2-5 are the pool ports
 // that ./pool.sh starts.
+// 1 is the plugin's own service on 8090; n >= 2 is 8093 + n (2 -> 8095). Shared
+// with the dial-failure message, so the port named is the port dialled.
+fn port_for(instance) {
+    if instance <= 1 {
+        8090
+    } else {
+        8093 + instance
+    }
+}
+
+// One token file for every instance: a new instance number needs no new grant.
 fn service_for(instance) {
-    let port = match instance {
-        2 => 8095,
-        3 => 8096,
-        4 => 8097,
-        5 => 8098,
-        _ => 8090,
-    };
-    let token = match instance {
-        2 => "~/.config/eidolon/browser-2.token",
-        3 => "~/.config/eidolon/browser-3.token",
-        4 => "~/.config/eidolon/browser-4.token",
-        5 => "~/.config/eidolon/browser-5.token",
-        _ => "~/.config/eidolon/browser.token",
-    };
     #{
         name: "browser",
-        base_url: `http://127.0.0.1:${port}`,
-        token_file: token,
+        base_url: `http://127.0.0.1:${port_for(instance)}`,
+        token_file: "~/.config/eidolon/browser.token",
         auth: #{ header: "Authorization", prefix: "Bearer " },
         timeout_s: 180,
+    }
+}
+
+// Ask the pool supervisor for this instance before dialling it. No supervisor is
+// not an error here: the dial below reports how to start one.
+async fn ensure_instance(instance) {
+    if instance <= 1 {
+        return Ok(())
+    }
+    let pool = #{
+        name: "browser-pool",
+        base_url: "http://127.0.0.1:8094",
+        token_file: "~/.config/eidolon/browser-pool.token",
+        auth: #{ header: "Authorization", prefix: "Bearer " },
+        // A spawn includes Chromium's own start-up, not just the service's accept().
+        timeout_s: 120,
+    };
+    let body = json::to_string(#{ "instance": instance })?;
+    match eidolon::api_request(pool, "POST", "/ensure", Some(body)).await {
+        // `api_request` answers with the body as a JSON string: parse before reading.
+        Ok(sent) => {
+            let reply = json::from_string(sent)?;
+            if reply.status == 200 {
+                return Ok(())
+            }
+            // A refusal is deliberate (guard, cap, spawn rate): keep its words.
+            let why = match json::from_string(reply.body) {
+                Ok(out) => match out.get("error") {
+                    Some(e) => e,
+                    None => "the pool refused the spawn",
+                },
+                Err(_) => "the pool refused the spawn",
+            };
+            Err(`the browser pool refused instance ${instance}: ${why}`)
+        }
+        // No supervisor on 8094: fall through; the dial error names the start command.
+        Err(_) => Ok(()),
     }
 }
 
@@ -86,6 +120,7 @@ async fn call_service(method, args) {
         Some(i) => i,
         None => 1,
     };
+    ensure_instance(instance).await?;
     let body = json::to_string(#{ "method": method, "args": args })?;
     // The service is declared, not started: `eidolon plugins service start browser` runs
     // it, and a machine that wants it always up runs it under systemd (both are in the
@@ -94,7 +129,13 @@ async fn call_service(method, args) {
     let sent = match eidolon::api_request(service_for(instance), "POST", "/call", Some(body)).await {
         Ok(r) => r,
         Err(e) => {
-            return Err(`the browser service is not answering on 127.0.0.1:8090 — start it with "eidolon plugins service start browser", or run it under systemd (see the plugin's README). The dial failed with: ${e}`);
+            // A failed dial is the operator's next command: name the port dialled and a
+            // start that serves it. Instance 1 has the service block; pool ports do not.
+            let how = match instance {
+                1 => "start it with `eidolon plugins service start browser`, or run it under systemd (see the plugin's README)",
+                _ => "start the pool with `./pool.sh start` in the plugin's directory: that starts the supervisor on 8094, and the supervisor starts instances on demand",
+            };
+            return Err(`the browser service for instance ${instance} is not answering on 127.0.0.1:${port_for(instance)} — ${how}. The dial failed with: ${e}`);
         }
     };
     let reply = json::from_string(sent)?;
