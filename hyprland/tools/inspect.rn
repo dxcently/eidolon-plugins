@@ -183,7 +183,7 @@ fn shown_by(monitors, ws) {
         }
         match m.get("activeWorkspace") {
             Some(a) => {
-                if id > 0 && int_field(a, "id") == id {
+                if (id > 0 && int_field(a, "id") == id) || (name != "" && str_field(a, "name") == name) {
                     return Some(str_field(m, "name"));
                 }
             }
